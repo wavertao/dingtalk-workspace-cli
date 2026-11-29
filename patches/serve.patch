@@ -1,0 +1,593 @@
+diff --git a/.changes/serve-mode.md b/.changes/serve-mode.md
+new file mode 100644
+index 0000000..8ef13d9
+--- /dev/null
++++ b/.changes/serve-mode.md
+@@ -0,0 +1,10 @@
++---
++category: Added
++---
++
++- **Serve mode** — `dws serve` keeps one process alive and runs commands in-process over a
++  loopback HTTP listener (`GET /health`, `POST /invoke`, `POST /send`). It removes the
++  1.5-1.7s process start-up from every call, taking a single command from 2.5-3.5s to under
++  0.5s for clients that issue one command per message. The listener is loopback-only and
++  disables the per-command version check and audit writer, which dominate a long-lived
++  process.
+diff --git a/cmd/main.go b/cmd/main.go
+index d3ef003..3285b4f 100644
+--- a/cmd/main.go
++++ b/cmd/main.go
+@@ -41,6 +41,11 @@ func main() {
+ }
+ 
+ func run() int {
++	// Serve mode keeps this process alive and runs commands in-process, so it
++	// takes over before the single-shot telemetry path below.
++	if handled, code := maybeServe(os.Args[1:]); handled {
++		return code
++	}
+ 	if handled, code := runSchemaCacheBuilder(os.Args[1:], os.Stdout); handled {
+ 		return code
+ 	}
+diff --git a/cmd/serve.go b/cmd/serve.go
+new file mode 100644
+index 0000000..858b1a1
+--- /dev/null
++++ b/cmd/serve.go
+@@ -0,0 +1,278 @@
++// Copyright 2026 Alibaba Group
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Serve mode keeps one process alive and routes commands into it over loopback
++// HTTP.
++//
++// Every `dws` invocation pays process start-up (package init, schema
++// registration, i18n) before the command runs: measured 1.5-1.7s against about
++// 0.3s of real work. A client that runs one command per message therefore pays
++// start-up per message, 2.5-3.5s end to end. Serve mode pays it once and reuses
++// the same process, bringing a single call back under 0.5s.
++//
++// Boundary: loopback only, no authentication (single-user machine). Never expose
++// the listener to a network.
++//
++// Endpoints:
++//
++//	GET  /health -> {"ok":true,"pid":N,"version":"..."}
++//	POST /invoke -> {"args":["chat","message","list","--limit","5"]}
++//	POST /send   -> {"conversationId":"...","text":"..."} with optional title,
++//	                idempotencyKey, atOpenDingTalkIds and aiTag
++package main
++
++import (
++	"encoding/json"
++	"flag"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"os"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/app"
++)
++
++// maxServeBody bounds a request body; command arguments are the only payload.
++const maxServeBody = 1 << 20
++
++// serveRequest is the convenient /send payload. /invoke takes raw argv instead.
++type serveRequest struct {
++	ConversationID string `json:"conversationId"`
++	Text           string `json:"text"`
++	Title          string `json:"title"`
++	AI             *bool  `json:"aiTag"`
++	IdempotencyKey string `json:"idempotencyKey"`
++	AtOpenIDs      string `json:"atOpenDingTalkIds"`
++}
++
++// serveResponse is returned by /invoke and /send. The command writes to a single
++// pipe, so Stdout and Stderr hold the same capture; Error carries the classified
++// message the app layer produced.
++type serveResponse struct {
++	OK       bool   `json:"ok"`
++	ExitCode int    `json:"exitCode"`
++	Stdout   string `json:"stdout,omitempty"`
++	Stderr   string `json:"stderr,omitempty"`
++	Error    string `json:"error,omitempty"`
++	Millis   int64  `json:"millis"`
++}
++
++// maybeServe handles `dws serve` before the normal run path builds the command
++// tree, so start-up is paid once instead of per request.
++func maybeServe(args []string) (bool, int) {
++	if len(args) == 0 || args[0] != "serve" {
++		return false, 0
++	}
++	return true, runServe(args[1:])
++}
++
++func runServe(args []string) int {
++	addr, ok := serveAddr(args)
++	if !ok {
++		fmt.Fprintf(os.Stderr, "[serve] invalid --addr (loopback host:port required)\n")
++		return 2
++	}
++
++	// Most commands issue a network version check (1.5-2s each); a long-lived
++	// process cannot pay it per message.
++	_ = os.Setenv("DWS_NO_UPDATE_CHECK", "1")
++	// The audit subsystem costs 2-3s per command in-process (JSONL open, flush,
++	// rotation), turning a 0.4s send into 3.4s. Use the CLI path when audit
++	// records are required.
++	_ = os.Setenv("DWS_AUDIT", "0")
++
++	listener, err := net.Listen("tcp", addr)
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "[serve] listen %s: %v\n", addr, err)
++		return 4
++	}
++
++	server := &http.Server{
++		Handler:           newServeMux(executeArgs),
++		ReadHeaderTimeout: 10 * time.Second,
++		IdleTimeout:       120 * time.Second,
++	}
++
++	fmt.Printf("[serve] listening on http://%s (pid %d)\n", listener.Addr().String(), os.Getpid())
++	if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
++		fmt.Fprintf(os.Stderr, "[serve] exit: %v\n", err)
++		return 4
++	}
++	return 0
++}
++
++// serveAddr parses `serve` flags and rejects anything that is not loopback.
++func serveAddr(args []string) (string, bool) {
++	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
++	fs.SetOutput(io.Discard)
++	addr := fs.String("addr", "127.0.0.1:7799", "listen address (loopback only)")
++	if err := fs.Parse(args); err != nil {
++		return "", false
++	}
++	if !isLoopbackAddr(*addr) {
++		return "", false
++	}
++	return *addr, true
++}
++
++// newServeMux builds the HTTP surface around an executor so tests can inject a
++// stub instead of running real commands.
++func newServeMux(execute func([]string) serveResponse) http.Handler {
++	mux := http.NewServeMux()
++
++	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
++		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pid": os.Getpid(), "version": app.RawVersion()})
++	})
++
++	mux.HandleFunc("/invoke", func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodPost {
++			writeJSON(w, http.StatusMethodNotAllowed, serveResponse{Error: "POST only"})
++			return
++		}
++		var body struct {
++			Args []string `json:"args"`
++		}
++		if err := json.NewDecoder(io.LimitReader(r.Body, maxServeBody)).Decode(&body); err != nil {
++			writeJSON(w, http.StatusBadRequest, serveResponse{Error: "bad json: " + err.Error()})
++			return
++		}
++		if len(body.Args) == 0 {
++			writeJSON(w, http.StatusBadRequest, serveResponse{Error: "empty args"})
++			return
++		}
++		// A nested serve would start a second listener from inside the first.
++		if body.Args[0] == "serve" {
++			writeJSON(w, http.StatusBadRequest, serveResponse{Error: "refuse to nest serve"})
++			return
++		}
++		writeJSON(w, http.StatusOK, execute(body.Args))
++	})
++
++	mux.HandleFunc("/send", func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodPost {
++			writeJSON(w, http.StatusMethodNotAllowed, serveResponse{Error: "POST only"})
++			return
++		}
++		var body serveRequest
++		if err := json.NewDecoder(io.LimitReader(r.Body, maxServeBody)).Decode(&body); err != nil {
++			writeJSON(w, http.StatusBadRequest, serveResponse{Error: "bad json: " + err.Error()})
++			return
++		}
++		if strings.TrimSpace(body.ConversationID) == "" || strings.TrimSpace(body.Text) == "" {
++			writeJSON(w, http.StatusBadRequest, serveResponse{Error: "conversationId and text are required"})
++			return
++		}
++		writeJSON(w, http.StatusOK, execute(buildSendArgs(body)))
++	})
++
++	return mux
++}
++
++// buildSendArgs maps the /send payload onto the chat message send command.
++func buildSendArgs(body serveRequest) []string {
++	args := []string{
++		"chat", "message", "send",
++		"--conversation-id", body.ConversationID,
++		"--content", body.Text,
++		"-f", "json",
++		"--yes",
++	}
++	if body.Title != "" {
++		args = append(args, "--title", body.Title)
++	}
++	if body.IdempotencyKey != "" {
++		args = append(args, "--idempotency-key", body.IdempotencyKey)
++	}
++	if body.AtOpenIDs != "" {
++		args = append(args, "--at-open-dingtalk-ids", body.AtOpenIDs)
++	}
++	if body.AI != nil && !*body.AI {
++		args = append(args, "--ai-tag=false")
++	}
++	return args
++}
++
++// executeMu serialises commands: the command tree and output sinks are process
++// level state, so concurrent runs would interleave their output. One command
++// takes 0.3-0.5s, which is enough for a single client.
++var executeMu sync.Mutex
++
++// executeArgs runs one dws command in this process and captures its output.
++func executeArgs(args []string) serveResponse {
++	executeMu.Lock()
++	defer executeMu.Unlock()
++
++	start := time.Now()
++	previous := os.Args
++	os.Args = append([]string{previous[0]}, args...)
++	defer func() { os.Args = previous }()
++
++	reader, writer, err := os.Pipe()
++	if err != nil {
++		return serveResponse{OK: false, Error: err.Error()}
++	}
++	oldOut, oldErr := os.Stdout, os.Stderr
++	os.Stdout, os.Stderr = writer, writer
++
++	output := make(chan string, 1)
++	go func() {
++		var builder strings.Builder
++		_, _ = io.Copy(&builder, reader)
++		output <- builder.String()
++	}()
++
++	code, _, message := appExecute()
++
++	_ = writer.Close()
++	os.Stdout, os.Stderr = oldOut, oldErr
++	text := <-output
++	_ = reader.Close()
++
++	result := serveResponse{
++		OK:       code == 0,
++		ExitCode: code,
++		Stdout:   text,
++		Millis:   time.Since(start).Milliseconds(),
++	}
++	if code != 0 {
++		result.Stderr = text
++		result.Error = message
++	}
++	return result
++}
++
++// isLoopbackAddr reports whether addr (host:port) is safe to bind for serve.
++func isLoopbackAddr(addr string) bool {
++	host, _, err := net.SplitHostPort(addr)
++	if err != nil {
++		return false
++	}
++	if host == "localhost" {
++		return true
++	}
++	ip := net.ParseIP(host)
++	return ip != nil && ip.IsLoopback()
++}
++
++func writeJSON(w http.ResponseWriter, status int, payload any) {
++	w.Header().Set("content-type", "application/json; charset=utf-8")
++	w.Header().Set("cache-control", "no-store")
++	w.WriteHeader(status)
++	encoder := json.NewEncoder(w)
++	encoder.SetEscapeHTML(false)
++	_ = encoder.Encode(payload)
++}
+diff --git a/cmd/serve_test.go b/cmd/serve_test.go
+new file mode 100644
+index 0000000..e34464b
+--- /dev/null
++++ b/cmd/serve_test.go
+@@ -0,0 +1,271 @@
++// Copyright 2026 Alibaba Group
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package main
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"testing"
++
++	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/testseam"
++)
++
++func TestMaybeServeOnlyMatchesServe(t *testing.T) {
++	cases := []struct {
++		name string
++		args []string
++		want bool
++	}{
++		{name: "empty", args: nil, want: false},
++		{name: "other command", args: []string{"chat", "message", "list"}, want: false},
++		{name: "serve prefix only", args: []string{"serve-mode"}, want: false},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			handled, _ := maybeServe(tc.args)
++			if handled != tc.want {
++				t.Fatalf("maybeServe(%v) handled = %v, want %v", tc.args, handled, tc.want)
++			}
++		})
++	}
++}
++
++func TestServeAddr(t *testing.T) {
++	cases := []struct {
++		name string
++		args []string
++		want string
++		ok   bool
++	}{
++		{name: "default", args: nil, want: "127.0.0.1:7799", ok: true},
++		{name: "custom loopback", args: []string{"--addr", "127.0.0.1:9000"}, want: "127.0.0.1:9000", ok: true},
++		{name: "localhost", args: []string{"--addr", "localhost:9000"}, want: "localhost:9000", ok: true},
++		{name: "wildcard rejected", args: []string{"--addr", "0.0.0.0:9000"}, ok: false},
++		{name: "lan address rejected", args: []string{"--addr", "192.168.1.10:9000"}, ok: false},
++		{name: "missing port rejected", args: []string{"--addr", "127.0.0.1"}, ok: false},
++		{name: "unknown flag rejected", args: []string{"--nope"}, ok: false},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			addr, ok := serveAddr(tc.args)
++			if ok != tc.ok {
++				t.Fatalf("serveAddr(%v) ok = %v, want %v", tc.args, ok, tc.ok)
++			}
++			if ok && addr != tc.want {
++				t.Fatalf("serveAddr(%v) = %q, want %q", tc.args, addr, tc.want)
++			}
++		})
++	}
++}
++
++func TestServeInvokeExecutesArgs(t *testing.T) {
++	var received []string
++	mux := newServeMux(func(args []string) serveResponse {
++		received = args
++		return serveResponse{OK: true, ExitCode: 0, Stdout: "ok\n"}
++	})
++
++	body := `{"args":["chat","message","list","--limit","5"]}`
++	response := serveRequestTo(t, mux, "/invoke", body)
++
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
++	}
++	if strings.Join(received, " ") != "chat message list --limit 5" {
++		t.Fatalf("executor received %v", received)
++	}
++	var payload serveResponse
++	decodeServe(t, response, &payload)
++	if !payload.OK || payload.Stdout != "ok\n" {
++		t.Fatalf("payload = %+v", payload)
++	}
++}
++
++func TestServeInvokeRejects(t *testing.T) {
++	cases := []struct {
++		name   string
++		method string
++		body   string
++		want   int
++	}{
++		{name: "wrong method", method: http.MethodGet, body: "", want: http.StatusMethodNotAllowed},
++		{name: "bad json", method: http.MethodPost, body: `{"args":`, want: http.StatusBadRequest},
++		{name: "empty args", method: http.MethodPost, body: `{"args":[]}`, want: http.StatusBadRequest},
++		{name: "nested serve", method: http.MethodPost, body: `{"args":["serve"]}`, want: http.StatusBadRequest},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			mux := newServeMux(func(args []string) serveResponse {
++				t.Fatalf("executor must not run, got %v", args)
++				return serveResponse{}
++			})
++			request := httptest.NewRequest(tc.method, "/invoke", strings.NewReader(tc.body))
++			response := httptest.NewRecorder()
++			mux.ServeHTTP(response, request)
++			if response.Code != tc.want {
++				t.Fatalf("status = %d, want %d", response.Code, tc.want)
++			}
++		})
++	}
++}
++
++func TestServeSendBuildsArgv(t *testing.T) {
++	noAITag := false
++	cases := []struct {
++		name string
++		body serveRequest
++		want string
++	}{
++		{
++			name: "required fields only",
++			body: serveRequest{ConversationID: "cid-1", Text: "hello"},
++			want: "chat message send --conversation-id cid-1 --content hello -f json --yes",
++		},
++		{
++			name: "optional fields",
++			body: serveRequest{
++				ConversationID: "cid-1",
++				Text:           "hello",
++				Title:          "topic",
++				IdempotencyKey: "k-1",
++				AtOpenIDs:      "id-1,id-2",
++			},
++			want: "chat message send --conversation-id cid-1 --content hello -f json --yes --title topic --idempotency-key k-1 --at-open-dingtalk-ids id-1,id-2",
++		},
++		{
++			name: "ai tag disabled",
++			body: serveRequest{ConversationID: "cid-1", Text: "hello", AI: &noAITag},
++			want: "chat message send --conversation-id cid-1 --content hello -f json --yes --ai-tag=false",
++		},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := strings.Join(buildSendArgs(tc.body), " "); got != tc.want {
++				t.Fatalf("buildSendArgs() = %q, want %q", got, tc.want)
++			}
++		})
++	}
++}
++
++func TestServeSendRequiresFields(t *testing.T) {
++	cases := []struct {
++		name string
++		body string
++	}{
++		{name: "missing text", body: `{"conversationId":"cid-1"}`},
++		{name: "missing conversation", body: `{"text":"hello"}`},
++		{name: "blank text", body: `{"conversationId":"cid-1","text":"   "}`},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			mux := newServeMux(func(args []string) serveResponse {
++				t.Fatalf("executor must not run, got %v", args)
++				return serveResponse{}
++			})
++			response := serveRequestTo(t, mux, "/send", tc.body)
++			if response.Code != http.StatusBadRequest {
++				t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
++			}
++		})
++	}
++}
++
++func TestServeHealthReportsProcess(t *testing.T) {
++	mux := newServeMux(func(args []string) serveResponse { return serveResponse{} })
++	request := httptest.NewRequest(http.MethodGet, "/health", nil)
++	response := httptest.NewRecorder()
++	mux.ServeHTTP(response, request)
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
++	}
++	var payload map[string]any
++	decodeServe(t, response, &payload)
++	if payload["ok"] != true {
++		t.Fatalf("ok = %v, want true", payload["ok"])
++	}
++	if _, exists := payload["pid"]; !exists {
++		t.Fatal("health payload has no pid")
++	}
++}
++
++func TestExecuteArgsCapturesOutput(t *testing.T) {
++	testseam.Swap(t, &appExecute, func() (int, string, string) {
++		fmt.Fprint(os.Stdout, "captured\n")
++		return 0, "path", ""
++	})
++
++	result := executeArgs([]string{"version"})
++	if !result.OK || result.ExitCode != 0 {
++		t.Fatalf("result = %+v", result)
++	}
++	if !strings.Contains(result.Stdout, "captured") {
++		t.Fatalf("stdout = %q", result.Stdout)
++	}
++}
++
++func TestExecuteArgsReportsFailure(t *testing.T) {
++	testseam.Swap(t, &appExecute, func() (int, string, string) {
++		fmt.Fprint(os.Stdout, "boom\n")
++		return 3, "path", "sanitized"
++	})
++
++	result := executeArgs([]string{"sheet", "read"})
++	if result.OK || result.ExitCode != 3 {
++		t.Fatalf("result = %+v", result)
++	}
++	if result.Error != "sanitized" || !strings.Contains(result.Stderr, "boom") {
++		t.Fatalf("result = %+v", result)
++	}
++}
++
++func TestIsLoopbackAddr(t *testing.T) {
++	cases := []struct {
++		addr string
++		want bool
++	}{
++		{addr: "127.0.0.1:7799", want: true},
++		{addr: "localhost:7799", want: true},
++		{addr: "[::1]:7799", want: true},
++		{addr: "0.0.0.0:7799", want: false},
++		{addr: "192.168.1.10:7799", want: false},
++		{addr: "127.0.0.1", want: false},
++		{addr: "not-an-address", want: false},
++	}
++	for _, tc := range cases {
++		t.Run(tc.addr, func(t *testing.T) {
++			if got := isLoopbackAddr(tc.addr); got != tc.want {
++				t.Fatalf("isLoopbackAddr(%q) = %v, want %v", tc.addr, got, tc.want)
++			}
++		})
++	}
++}
++
++func serveRequestTo(t *testing.T, handler http.Handler, path string, body string) *httptest.ResponseRecorder {
++	t.Helper()
++	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
++	response := httptest.NewRecorder()
++	handler.ServeHTTP(response, request)
++	return response
++}
++
++func decodeServe(t *testing.T, response *httptest.ResponseRecorder, target any) {
++	t.Helper()
++	if err := json.Unmarshal(response.Body.Bytes(), target); err != nil {
++		t.Fatalf("decode response: %v", err)
++	}
++}
